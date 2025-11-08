@@ -1,359 +1,235 @@
+import argparse
 import os
-import re
-import glob
 import time
-import datetime
-import random
-from datetime import timedelta
+from typing import Tuple
 
-import numpy as np
 import pandas as pd
-
 import torch
 import torch.nn as nn
-from torch.nn.utils.clip_grad import clip_grad_norm
-from torch.nn.utils import clip_grad_norm_, clip_grad_value_
-from torch.optim import SGD
-
-import matplotlib.pyplot as plt
-
-# add the progress bar
-from tqdm import tqdm
-
-from transformers import AdamW
-from transformers import get_linear_schedule_with_warmup, get_cosine_schedule_with_warmup
-from transformers import AutoTokenizer, T5EncoderModel, T5Tokenizer, BertTokenizerFast, BertModel
-from tokenizers.pre_tokenizers import Whitespace
-
-pre_tokenizer = Whitespace()
-
-# pre-defined functions
-from llmprop_multimodal_model import Predictor
-from llmprop_utils import *
-from llmprop_multimodal_dataset import *
-from llmprop_multimodal_args_parser import *
-
-# for metrics
-from torchmetrics.classification import BinaryAUROC
 from sklearn import metrics
-from scipy.stats import pearsonr, spearmanr, kendalltau
-from statistics import stdev
+from transformers import AutoTokenizer, T5EncoderModel
 
-# for Weight&Biases
-import wandb
-from wandb import AlertLevel
-from datetime import timedelta
+from llmprop_dataset import create_dataloaders
+from llmprop_model import Predictor
+from llmprop_utils import (
+    generate_mofseq,
+    time_format,
+    z_denormalize,
+    mm_denormalize,
+    ls_denormalize,
+)
 
-# import bitsandbytes as bnb
-# from bitsandbytes.optim import Adam8bit
-import subprocess
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Evaluate a fine-tuned LLMProp checkpoint")
+    parser.add_argument("--checkpoint", required=True, help="Path to the model checkpoint (.pt) to evaluate")
+    parser.add_argument(
+        "--property_name",
+        default="FE_atom",
+        help="Target property column contained in the dataset",
+    )
+    parser.add_argument(
+        "--train_data_path",
+        default=None,
+        help="Path to the CSV file used to compute normalization statistics. Defaults to data/<property>/mofseq/train.csv",
+    )
+    parser.add_argument(
+        "--test_data_path",
+        default=None,
+        help="Path to the CSV file containing the evaluation split. Defaults to data/<property>/mofseq/test.csv",
+    )
+    parser.add_argument("--input_type", default="mofseq", help="Input column that the checkpoint expects")
+    parser.add_argument("--max_len", type=int, default=512, help="Maximum input token length")
+    parser.add_argument("--inference_bs", type=int, default=512, help="Batch size during evaluation")
+    parser.add_argument("--drop_rate", type=float, default=0.2, help="Dropout rate of the predictor head")
+    parser.add_argument(
+        "--normalizer",
+        choices=["z_norm", "mm_norm", "ls_norm", "no_norm"],
+        default="z_norm",
+        help="Label normalization technique used during training",
+    )
+    parser.add_argument(
+        "--pooling",
+        choices=["cls", "mean"],
+        default="cls",
+        help="Pooling strategy that was used during training",
+    )
+    parser.add_argument(
+        "--model_name",
+        choices=["llmprop", "llmprop_finetune"],
+        default="llmprop_finetune",
+        help="Backbone variant used during training",
+    )
+    return parser.parse_args()
+
+
+def _default_split_path(split: str, property_name: str, input_type: str) -> str:
+    candidates = [
+        os.path.join("data", property_name, input_type, f"{split}.csv"),
+        os.path.join("data", property_name.lower(), input_type, f"{split}.csv"),
+        os.path.join("data", property_name.upper(), input_type, f"{split}.csv"),
+    ]
+
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+
+    # Fall back to the conventional layout even if the file is missing so the
+    # subsequent existence check can raise a helpful error message.
+    return candidates[1]
+
+
+def _prepare_dataframe(
+    df: pd.DataFrame,
+    tokenizer,
+    input_type: str,
+    max_length: int,
+) -> pd.DataFrame:
+    if input_type != "mofseq":
+        raise ValueError(f"This evaluation script currently supports input_type='mofseq'. Received: {input_type}")
+    df = generate_mofseq(df, tokenizer, input_type, max_length=max_length)
+    df = df.dropna(subset=[input_type]).drop_duplicates(subset=[input_type]).reset_index(drop=True)
+    return df
+
+
+def _build_tokenizer(pooling: str):
+    tokenizer = AutoTokenizer.from_pretrained("t5-small")
+    if pooling == "cls":
+        tokenizer.add_tokens(["[CLS]"])
+    tokenizer.add_tokens(["<mofname>", "</mofname>", "<mofid>", "</mofid>"])
+    return tokenizer
+
+
+def _load_checkpoint(
+    model: nn.Module,
+    checkpoint_path: str,
+    device: torch.device,
+) -> None:
+    state_dict = torch.load(checkpoint_path, map_location=device)
+    model.load_state_dict(state_dict, strict=False)
+
 
 def evaluate(
-    model, 
-    mae_loss_function, 
-    test_dataloader, 
-    train_labels_mean, 
-    train_labels_std, 
-    property_name,
-    device,
-    task_name,
-    normalizer="z_norm"
-):
-    test_start_time = time.time()
-
+    model: nn.Module,
+    dataloader: torch.utils.data.DataLoader,
+    device: torch.device,
+    mae_loss: nn.Module,
+    train_labels_mean: torch.Tensor,
+    train_labels_std: torch.Tensor,
+    train_labels_min: torch.Tensor,
+    train_labels_max: torch.Tensor,
+    normalizer: str = "z_norm",
+) -> Tuple[float, float, list, list]:
     model.eval()
+    predictions, targets = [], []
 
-    total_test_loss = 0
-    predictions_list = []
-    targets_list = []
-    embeddings_list = []
+    with torch.no_grad():
+        for batch in dataloader:
+            batch_inputs, batch_masks, batch_labels = tuple(t.to(device) for t in batch)
+            _, preds = model(batch_inputs, batch_masks)
 
-    for step, batch in enumerate(test_dataloader):
-        with torch.no_grad():
-            if preprocessing_strategy == 'xVal':
-                batch_inputs, batch_masks, batch_labels, batch_x_num = tuple(b.to(device) for b in batch)
-                _, predictions = model(batch_inputs, batch_masks, x_num=batch_x_num)
-            else:
-                batch_inputs, batch_masks, batch_labels = tuple(b.to(device) for b in batch)
-                _, predictions = model(batch_inputs, batch_masks)
+            if normalizer == "z_norm":
+                preds = z_denormalize(preds, train_labels_mean, train_labels_std)
+            elif normalizer == "mm_norm":
+                preds = mm_denormalize(preds, train_labels_min, train_labels_max)
+            elif normalizer == "ls_norm":
+                preds = ls_denormalize(preds)
+            elif normalizer == "no_norm":
+                pass
 
-            if task_name == "classification":
-                predictions_denorm = predictions
+            predictions.extend(preds.squeeze(-1).cpu().tolist())
+            targets.extend(batch_labels.squeeze(-1).cpu().tolist())
 
-            elif task_name == "regression":
-                if normalizer == 'z_norm':
-                    predictions_denorm = z_denormalize(predictions, train_labels_mean, train_labels_std)
+    predictions_tensor = torch.tensor(predictions)
+    targets_tensor = torch.tensor(targets)
+    mae = mae_loss(predictions_tensor, targets_tensor)
+    r2 = metrics.r2_score(targets, predictions)
+    return mae.item(), r2, predictions, targets
 
-                elif normalizer == 'mm_norm':
-                    predictions_denorm = mm_denormalize(predictions, train_labels_min, train_labels_max)
 
-                elif normalizer == 'ls_norm':
-                    predictions_denorm = ls_denormalize(predictions)
+def main():
+    args = parse_args()
 
-                elif normalizer == 'no_norm':
-                    predictions_denorm = predictions
-
-        predictions_detached = predictions_denorm.detach().cpu().numpy()
-        targets = batch_labels.detach().cpu().numpy()
-        # embeddings_detached = embeddings.detach().cpu().numpy()
-
-        for i in range(len(predictions_detached)):
-            predictions_list.append(predictions_detached[i][0])
-            targets_list.append(targets[i])
-            # embeddings_list.append(embeddings_detached[i])
-        
-    if task_name == "classification":
-        test_performance = get_roc_score(predictions_list, targets_list)
-        print(f"\n Test ROC score on predicting {property_name} = {test_performance}")
-
-    elif task_name == "regression":
-        predictions_tensor = torch.tensor(predictions_list)
-        targets_tensor = torch.tensor(targets_list)
-        test_performance = mae_loss_function(predictions_tensor.squeeze(), targets_tensor.squeeze())
-        r2 = metrics.r2_score(targets_list, predictions_list)
-
-        print(f"\n The test performance on predicting {property}:")
-        print(f"MAE error = {test_performance}")
-        print(f"R2 score = {r2}")
-
-    average_test_loss = total_test_loss / len(test_dataloader)
-    test_ending_time = time.time()
-    testing_time = time_format(test_ending_time-test_start_time)
-    print(f"Testing took {testing_time} \n")
-
-    return predictions_list, test_performance
-
-if __name__ == "__main__":
-    # check if the GPU is available
     if torch.cuda.is_available():
         device = torch.device("cuda")
-        print(f'Number of available devices: {torch.cuda.device_count()}')
-        print(f'Current device is: {torch.cuda.current_device()}')
-        n_gpus = torch.cuda.device_count()
-        print("Evaluating on", n_gpus, "GPUs!")
-        print('-'*50)
+        print(f"Using GPU: {torch.cuda.get_device_name(0)}")
     else:
-        print("No GPU available, please connect to the GPU first or continue to use CPU instead")
-        print('-'*50)
         device = torch.device("cpu")
-        
-    # parse Arguments
-    args = args_parser()
-    config = vars(args)
-    
-    inference_batch_size = config.get('inference_bs')
-    max_length = config.get('max_len')
-    drop_rate = config.get('dr')
-    preprocessing_strategy = config.get('preprocessing_strategy')
-    tokenizer_name = config.get('tokenizer')
-    pooling = config.get('pooling')
-    normalizer_type = config.get('normalizer')
-    property_name = config.get('property_name')
-    data_path = config.get('data_path')
-    input_type = config.get('input_type')
-    dataset_name = config.get('dataset_name')
-    model_name = config.get('model_name')
-    task_name = "regression"
-    iteration_no = 1
-    additional_samples_type = 'top_10k'
-    
-    if model_name == "matbert":
-        pooling = None
+        print("Using CPU")
 
-    # prepare the data 
-    def concatenate_and_shuffle(df_1, df_2):
-        concatenated_df = pd.concat([df_1, df_2], ignore_index=True)
-        shuffled_df = concatenated_df.sample(frac=1, random_state=42).reset_index(drop=True)
-        return shuffled_df
+    train_path = args.train_data_path or _default_split_path("train", args.property_name, args.input_type)
+    test_path = args.test_data_path or _default_split_path("test", args.property_name, args.input_type)
 
-    train_data = pd.read_csv(f"/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/data/properties/{property_name.lower()}/train.csv")
-    additional_train_data = pd.read_csv(f"/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/data/properties/{property_name.lower()}/iterative_training/additional_train_data_for_iteration_{iteration_no}_{additional_samples_type}.csv")
-    train_data = concatenate_and_shuffle(train_data, additional_train_data)
-    
-    test_data = pd.read_csv(f"/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/data/properties/fe_atom/test.csv")
-    
-    # drop duplicates in test data
-    if input_type in ["mof_name","mofkey","mofid_v1"]:
-        train_data = train_data.dropna(subset=[input_type]).reset_index(drop=True)
-        test_data = test_data.dropna(subset=[input_type]).reset_index(drop=True)
+    if not os.path.exists(train_path):
+        raise FileNotFoundError(f"Training data not found at {train_path}")
+    if not os.path.exists(test_path):
+        raise FileNotFoundError(f"Test data not found at {test_path}")
 
-    # define the tokenizer
-    if tokenizer_name == 't5_tokenizer':
-        tokenizer = AutoTokenizer.from_pretrained("t5-small")
+    print(f"Loading training data from {train_path}")
+    train_df = pd.read_csv(train_path)
+    print(f"Loading test data from {test_path}")
+    test_df = pd.read_csv(test_path)
 
-    elif tokenizer_name == 'modified':
-        tokenizer = AutoTokenizer.from_pretrained("/n/fs/rnspace/projects/vertaix/LLM-Prop/tokenizers/new_pretrained_t5_tokenizer_on_modified_oneC4files_and_mp22_web_descriptions_32k_vocab") #old_version_trained_on_mp_web_only
+    tokenizer = _build_tokenizer(args.pooling)
 
-    elif tokenizer_name == 'matbert_tokenizer':
-        tokenizer = BertTokenizerFast.from_pretrained("/n/fs/rnspace/projects/vertaix/MatBERT/matbert-base-uncased", do_lower_case=True)
+    train_df_prepared = _prepare_dataframe(train_df, tokenizer, args.input_type, args.max_len)
+    test_df_prepared = _prepare_dataframe(test_df, tokenizer, args.input_type, args.max_len)
 
-    # add defined special tokens to the tokenizer
-    if pooling == 'cls':
-        tokenizer.add_tokens(["[CLS]"])
-    
-    if preprocessing_strategy == "xVal":
-        tokenizer.add_tokens(["[NUM]"])
-        
-    if input_type == "mof_name_and_cif_string":
-        tokenizer.add_tokens(["[SEP]"])
-    elif input_type == "combined_mof_str":
-        tokenizer.add_tokens(["<mofname>","</mofname>",
-                              "<mofid>","</mofid>",
-                              "<mofkey>","</mofkey>"
-                              ])
-    elif input_type == "mofname_and_mofid":
-        tokenizer.add_tokens(["<mofname>","</mofname>",
-                              "<mofid>","</mofid>",
-                              ])
-    
-    if input_type == "mofkey":
-        train_data[input_type] = train_data[input_type].apply(clean_mofkey)
-        valid_data[input_type] = valid_data[input_type].apply(clean_mofkey)
-        test_data[input_type] = test_data[input_type].apply(clean_mofkey)
-    elif input_type == "mofid_v1":
-        train_data[input_type] = train_data[input_type].apply(clean_mofid)
-        valid_data[input_type] = valid_data[input_type].apply(clean_mofid)
-        test_data[input_type] = test_data[input_type].apply(clean_mofid)
-    elif input_type == "combined_mof_str":
-        train_data = combine_mof_string_representations(train_data, tokenizer, input_type, max_length=max_length)
-        valid_data = combine_mof_string_representations(valid_data, tokenizer, input_type, max_length=max_length)
-        test_data = combine_mof_string_representations(test_data, tokenizer, input_type, max_length=max_length) 
-    elif input_type == "mofname_and_mofid":
-        train_data = combined_mofname_and_mofid(train_data, tokenizer, input_type, max_length=max_length)
-        test_data = combined_mofname_and_mofid(test_data, tokenizer, input_type, max_length=max_length)
-        
-    train_data = train_data.drop_duplicates(subset=[input_type]).reset_index(drop=True)
-    test_data = test_data.drop_duplicates(subset=[input_type]).reset_index(drop=True)
-    
-    train_labels_array = np.array(train_data[property_name])
-    train_labels_mean = torch.mean(torch.tensor(train_labels_array))
-    train_labels_std = torch.std(torch.tensor(train_labels_array))
-    train_labels_min = torch.min(torch.tensor(train_labels_array))
-    train_labels_max = torch.max(torch.tensor(train_labels_array))
+    train_labels = torch.tensor(train_df_prepared[args.property_name].to_numpy(), dtype=torch.float32)
+    train_labels_mean = train_labels.mean()
+    train_labels_std = train_labels.std()
+    train_labels_min = train_labels.min()
+    train_labels_max = train_labels.max()
 
-    if preprocessing_strategy == "none":
-        train_data = train_data
-        test_data = test_data
-        # valid_data = valid_data
+    dataloader = create_dataloaders(
+        tokenizer,
+        test_df_prepared,
+        args.max_len,
+        args.inference_bs,
+        property_value=args.property_name,
+        pooling=args.pooling,
+        normalize=False,
+        input_type=args.input_type,
+    )
 
-    elif preprocessing_strategy == "xVal":
-        train_data['list_of_numbers_in_input'] = train_data[input_type].apply(get_numbers_in_a_sentence)
-        train_data[input_type] = train_data[input_type].apply(replace_numbers_with_num)
+    base_model = T5EncoderModel.from_pretrained("google/t5-v1_1-small")
+    base_model.resize_token_embeddings(len(tokenizer))
+    predictor = Predictor(base_model, 512, drop_rate=args.drop_rate, pooling=args.pooling, model_name=args.model_name)
+    predictor.to(device)
 
-    # define loss functions
-    mae_loss_function = nn.L1Loss()
-    bce_loss_function = nn.BCEWithLogitsLoss()
+    _load_checkpoint(predictor, args.checkpoint, device)
 
-    freeze = False # a boolean variable to determine if we freeze the pre-trained T5 weights 
-    
-    data_to_name = {
-        '0':'train',
-        '1':'test',
-        '2':'valid'
-    }
-    input_to_ckpt = {
-        'mof_name': '/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/checkpoints/1m_mof/mofbench_llmprop_best_checkpoint_for_FE_atom_regression_mof_name_none_153_tokens_300_epochs_0.001_0.2_100.0%_no_outliers.pt',
-        'mofkey':'/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/checkpoints/1m_mof/mofbench_llmprop_best_checkpoint_for_FE_atom_regression_mofkey_none_102_tokens_300_epochs_0.001_0.2_100.0%_no_outliers.pt', 
-        'mofid_v1':'/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/checkpoints/1m_mof/mofbench_llmprop_best_checkpoint_for_FE_atom_regression_mofid_v1_none_2000_tokens_200_epochs_0.001_0.2_100.0%_no_outliers.pt',
-        'mofname_and_mofid':f'/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/checkpoints/1m_mof/mofbench_llmprop_finetune_iteration_{iteration_no}_{additional_samples_type}_best_checkpoint_for_FE_atom_regression_mofname_and_mofid_none_2000_tokens_200_epochs_0.001_0.2_100.0%_no_outliers.pt',
-    }
-    
-    for j, data in enumerate([test_data]):
-        #get the length of the longest composition
-        if input_type in ["mof_name","mofkey"]:
-            max_length = get_max_len(data, tokenizer, input_type)
-            print('\nThe longest composition has', max_length, 'tokens\n')
+    mae_loss = nn.L1Loss()
 
-        print('max length:', max_length)
-        
-        if max_length <= 888:
-            inference_batch_size = 128 * n_gpus
-        elif max_length == 1500:
-            inference_batch_size = 64 * n_gpus
-        elif max_length == 2000:
-            inference_batch_size = 32 * n_gpus
+    print("Starting evaluation...")
+    start_time = time.time()
+    mae, r2, preds, targets = evaluate(
+        predictor,
+        dataloader,
+        device,
+        mae_loss,
+        train_labels_mean,
+        train_labels_std,
+        train_labels_min,
+        train_labels_max,
+        normalizer=args.normalizer,
+    )
+    elapsed = time_format(time.time() - start_time)
 
-        print("labels statistics on training set:")
-        print("Mean:", train_labels_mean)
-        print("Standard deviation:", train_labels_std)
-        print("Max:", train_labels_max)
-        print("Min:", train_labels_min)
-        print("-"*50)
-        
-        print("======= Evaluating on test set ========")
-        
-        # averaging the results over 5 runs
-        predictions = []
-        test_results = []
-        seed = 42
-        offset = 10
-        
-        for i in range(1):
-            np.random.seed(seed + (i*offset))
-            random.seed(seed + (i*offset))
-            torch.manual_seed(seed + (i*offset))
-            torch.cuda.manual_seed(seed + (i*offset))
-            # When running on the CuDNN backend, two further options must be set
-            torch.backends.cudnn.deterministic = True
-            torch.backends.cudnn.benchmark = False
-            # Set a fixed value for the hash seed
-            os.environ["PYTHONHASHSEED"] = str(seed + (i*offset))
+    print(f"MAE: {mae:.6f}")
+    print(f"R2: {r2:.6f}")
+    print(f"Evaluation finished in {elapsed}")
 
-            # define the model
-            if model_name in ["llmprop", "llmprop_finetune"]:
-                base_model = T5EncoderModel.from_pretrained("google/t5-v1_1-small") 
-                base_model_output_size = 512
-            elif model_name == "matbert":
-                base_model = BertModel.from_pretrained("/n/fs/rnspace/projects/vertaix/MatBERT/matbert-base-uncased")
-                base_model_output_size = 768
+    results_df = test_df_prepared.copy()
+    results_df["prediction"] = preds
+    results_df["target"] = targets
+    output_path = os.path.join(
+        os.path.dirname(args.checkpoint),
+        f"evaluation_{args.property_name.lower()}_predictions.csv",
+    )
+    results_df[["prediction", "target"]].to_csv(output_path, index=False)
+    print(f"Saved predictions to {output_path}")
 
-            # freeze the pre-trained LM's parameters
-            if freeze:
-                for param in base_model.parameters():
-                    param.requires_grad = False
 
-            # resizing the model input embeddings matrix to adapt to newly added tokens by the new tokenizer
-            # this is to avoid the "RuntimeError: CUDA error: device-side assert triggered" error
-            base_model.resize_token_embeddings(len(tokenizer))
-            
-            best_model_path = input_to_ckpt[input_type]
-            # best_model_path = '/n/fs/rnspace/projects/vertaix/MOF-FreeEnergy/checkpoints/1m_mof/mofbench_llmprop_finetune_best_checkpoint_for_FE_atom_regression_mofname_and_mofid_none_2000_tokens_300_epochs_0.001_0.2_100.0%_no_outliers.pt'
-            
-            best_model = Predictor(base_model, base_model_output_size, drop_rate=drop_rate, pooling=pooling, model_name=model_name)
-
-            device_ids = [d for d in range(torch.cuda.device_count())]
-
-            if torch.cuda.is_available():
-                best_model = nn.DataParallel(best_model, device_ids=device_ids).cuda()
-            else:
-                best_model.to(device)
-
-            if isinstance(best_model, nn.DataParallel):
-                best_model.module.load_state_dict(torch.load(best_model_path, map_location=torch.device(device)), strict=False)
-            else:
-                best_model.load_state_dict(torch.load(best_model_path, map_location=torch.device(device)), strict=False) 
-                best_model.to(device)
-            
-            dataloader = create_dataloaders(
-                tokenizer, 
-                data, 
-                max_length, 
-                inference_batch_size, 
-                property_value=property_name, 
-                pooling=pooling,
-                normalize=False,
-                input_type=input_type,
-                preprocessing_strategy=preprocessing_strategy
-            )
-            
-            predictions_list, test_performance = evaluate(best_model, mae_loss_function, dataloader, train_labels_mean, train_labels_std, property, device, task_name, normalizer=normalizer_type)
-            predictions.append(predictions_list)
-            test_results.append(test_performance)
-
-        # save the averaged predictions
-        data['predicted_FE_atom'] = predictions_list
-        data.to_csv(f"vertaix/MOF-FreeEnergy/statistics/1m_mof/mofbench_llmprop_finetune_iteration_{iteration_no}_{additional_samples_type}_test_stats_for_FE_atom_regression_mofname_and_mofid_none_2000_tokens_200_epochs_0.001_0.2_100.0%_no_outliers.csv")
-        
-        test_predictions = {f"mof_name":list(train_data['mof_name']), f"actual_{property}":list(test_data[property]), f"predicted_{property}":averaged_predictions}
-        saveCSV(pd.DataFrame(test_predictions), f"{statistics_directory}/llm4mat_rebuttal_{model_name}_test_stats_for_{property}_{task_name}_{input_type}_{preprocessing_strategy}_{max_length}_tokens_200_epochs.csv")
-        
+if __name__ == "__main__":
+    main()
